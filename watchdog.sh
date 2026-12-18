@@ -16,8 +16,6 @@ flock -n 9 || exit 0
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
-KEY=$(sed -nE 's/^WAHA_API_KEY=\s*(\S+).*/\1/p' "$DIR/.env")
-
 check_container() {
     local name=$1 state health
     state=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)
@@ -52,7 +50,13 @@ if [ -n "$MEM" ] && [ $(( MEM / 1048576 )) -ge $MEM_LIMIT_MB ]; then
     exit 0
 fi
 
-api() { docker exec waha_service curl -s -m 15 -H "X-Api-Key: $KEY" "$@"; }
+# Ключ остаётся в контейнере и не выводится в аргументы curl или docker exec.
+api() {
+    docker exec waha_service sh -c '
+        test -n "$WAHA_API_KEY" || exit 1
+        printf "X-Api-Key: %s\n" "$WAHA_API_KEY" | curl -fsS -m 15 -H @- "$@"
+    ' sh "$@"
+}
 
 STATUS=$(api "http://localhost:3000/api/sessions/$SESSION" | python3 -c "import sys,json;print(json.load(sys.stdin).get('status',''))" 2>/dev/null)
 PREV=$(cat "$STATE_DIR/status" 2>/dev/null)

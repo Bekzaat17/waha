@@ -10,17 +10,19 @@ services:
     image: devlikeapro/waha@sha256:41283bd89922ec3f722e5a772b844c451634d4aa72e9c34043c3480184f970fe  # 2026.9.1
     container_name: waha_service
     restart: always
-    env_file:
-      - .env
     expose:
       - "3000"
     environment:
-      - WAHA_DOMAIN=waha.rehubpro.kz
-      - VIRTUAL_HOST=waha.rehubpro.kz
-      - LETSENCRYPT_HOST=waha.rehubpro.kz
-      - LETSENCRYPT_EMAIL=admin@rehubpro.kz
+      - WAHA_API_KEY=${WAHA_API_KEY:?Set API key}
+      - WAHA_DASHBOARD_ENABLED=false
+      - WHATSAPP_SWAGGER_ENABLED=false
+      - WHATSAPP_HOOK_URL=http://whatsapp-gateway:8000/webhook
+      - WHATSAPP_HOOK_EVENTS=message
+      - WHATSAPP_HOOK_CUSTOM_HEADERS=X-Webhook-Secret:${GATEWAY_WEBHOOK_SECRET:?Set webhook secret}
+      - WHATSAPP_RESTART_ALL_SESSIONS=True
+      - WHATSAPP_START_SESSION=default
       - WHATSAPP_DEFAULT_ENGINE=NOWEB
-      - WAHA_PRINT_QR=true
+      - WAHA_PRINT_QR=false
       - WHATSAPP_API_KEY_EXCLUDE_PATH=ping,health
       - TZ=Asia/Almaty
       # В образе стоит 16 ГБ — Node почти не чистит память и упирается в лимит контейнера (1G).
@@ -31,7 +33,7 @@ services:
     volumes:
       - ./waha_sessions:/app/.sessions
     networks:
-      - core_backend
+      - internal
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-m", "10", "http://localhost:3000/ping"]
       interval: 30s
@@ -50,11 +52,15 @@ services:
     build: ./gateway
     container_name: whatsapp_gateway
     restart: always
-    env_file:
-      - .env
     expose:
       - "8000"
     environment:
+      - WAHA_API_KEY=${WAHA_API_KEY:?Set API key}
+      - GATEWAY_API_KEY
+      - GATEWAY_LOGIN_TOKEN
+      - WAHA_EXPECTED_PHONE
+      - GATEWAY_DOMAIN_KEYS
+      - GATEWAY_WEBHOOK_SECRET
       - VIRTUAL_HOST=wh-gateway.rehubpro.kz
       - LETSENCRYPT_HOST=wh-gateway.rehubpro.kz
       - LETSENCRYPT_EMAIL=admin@rehubpro.kz
@@ -64,6 +70,7 @@ services:
       # Только чтение: gateway берёт отсюда номер телефона по LID
       - ./waha_sessions/noweb/default:/app/waha_lids:ro
     networks:
+      internal:
       core_backend:
         aliases:
           - wh-gateway.internal
@@ -82,5 +89,6 @@ services:
           memory: 64M
 
 networks:
+  internal: {}
   core_backend:
     external: true
