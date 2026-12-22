@@ -147,6 +147,28 @@ class GatewayTests(unittest.TestCase):
         self.client.delete("/remove/" + PHONE, params={"domain": A}, headers=AUTH)
         self.assertFalse(main.routes.deliver())
 
+    def test_start_from_previous_registration_cannot_restore_consent(self):
+        now = int(time.time())
+        main.routes.enqueue(PHONE, "stop", "s", now - 100)
+        main.routes.remove(PHONE, A)
+        main.routes.register(PHONE, B)
+        self.assertFalse(main.routes.enqueue(PHONE, "start", "late", now - 20))
+        self.assertEqual(
+            main.routes.reserve_send(B, PHONE, "new", "message"), "blocked"
+        )
+
+    def test_history_resumes_after_restart(self):
+        end = int(time.time())
+        db = main.routes
+        db.window(PHONE, end)
+        db.advance(PHONE, end, 0, ["event"], 50)
+        reopened = main.Routes(self.path, KEYS)
+        self.assertEqual(reopened.window(PHONE, end + 100)[1:3], (end, 1))
+        reopened.advance(PHONE, end, 1, [], 50)
+        self.assertEqual(reopened.window(PHONE, end + 100)[:3], (end, end + 100, 0))
+        with self.assertRaises(ValueError):
+            reopened.window("77000000003", end + 100)
+
     def test_import_once(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -176,8 +198,9 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(db.reserve_send(B, PHONE, "2", "x"), "blocked")
 
     @patch("main.WAHA_API_KEY", "test")
+    @patch("main.history_ready", return_value=True)
     @patch("main.waha_request")
-    def test_no_repeat_after_timeout(self, http):
+    def test_no_repeat_after_timeout(self, http, ready):
         import requests
 
         info = Mock()
@@ -241,3 +264,80 @@ class GatewayTests(unittest.TestCase):
                     list(pool.map(lambda _: db.deliver(), range(2))), [True, True]
                 )
             self.assertEqual(len(set(c.args[0] for c in post.call_args_list)), 2)
+
+    @patch("main.waha_request")
+    def test_replay_stop_and_outdated_start(self, http):
+        self.addCleanup(setattr, main, "history_ok", False)
+        now = int(time.time())
+        info = Mock(status_code=200)
+        info.json.return_value = {
+            "me": {"id": PHONE + "@c.us"},
+            "status": "WORKING",
+            "config": {"noweb": {"store": {"enabled": True}}},
+        }
+
+        def page(rows):
+            p = Mock()
+            p.__enter__ = Mock(return_value=p)
+            p.__exit__ = Mock(return_value=False)
+            p.status_code = 200
+            p.raw.read.return_value = json.dumps(rows).encode()
+            return p
+
+        stop = {
+            "id": "s",
+            "from": PHONE + "@c.us",
+            "fromMe": False,
+            "timestamp": now - 1,
+            "body": "СТОП",
+        }
+        http.side_effect = [info] + [
+            page([stop]),
+            info,
+            page([{**stop, "body": "start", "timestamp": now - 4, "id": "old"}]),
+            info,
+            page([]),
+            info,
+        ] * 2
+        main.replay_commands()
+        self.assertTrue(main.history_ready())
+        self.assertEqual(main.routes.reserve_send(A, PHONE, "after", "x"), "blocked")
+        self.assertEqual(main.routes.counts()[1], 1)
+
+    @patch("main.history_ready", return_value=False)
+    @patch("main.waha_request")
+    def test_no_sending_during_gap(self, http, ready):
+        http.return_value.json.return_value = {
+            "me": {"id": PHONE + "@c.us"},
+            "status": "WORKING",
+        }
+        result = self.client.post(
+            "/send",
+            json=dict(
+                phone=PHONE,
+                domain=A,
+                text="test",
+                operation="00000000-0000-4000-8000-000000000003",
+            ),
+            headers=AUTH,
+        )
+        self.assertEqual(result.status_code, 503)
+        self.assertEqual(result.json()["detail"], "consent_sync_pending")
+        http.assert_called_once()
+
+    def test_delayed_gap_survives_restart(self):
+        db = main.routes
+        t = int(time.time())
+        db.window(PHONE, t)
+        db.advance(PHONE, t, 0, [], 50)
+        db.window(PHONE, t + 7200)
+        db.advance(PHONE, t + 7200, 0, [], 50)
+        db = main.Routes(self.path, KEYS)
+        self.assertEqual(
+            db.reserve_send(A, PHONE, "blocked", "text"), "consent_sync_pending"
+        )
+        db.window(PHONE, t + 7501)
+        self.assertLessEqual(db.lower_bound(), t)
+        db.enqueue(PHONE, "stop", "delayed", t + 60)
+        db.advance(PHONE, t + 7501, 0, [], 50)
+        self.assertEqual(db.reserve_send(A, PHONE, "blocked", "text"), "blocked")

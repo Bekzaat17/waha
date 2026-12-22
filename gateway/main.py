@@ -60,6 +60,7 @@ async def lifespan(app):
     workers = [
         threading.Thread(target=routes.run, args=(stop,), daemon=True) for _ in range(4)
     ]
+    workers.append(threading.Thread(target=history_worker, args=(stop,), daemon=True))
     for worker in workers:
         worker.start()
     app.state.workers = workers
@@ -144,12 +145,51 @@ def resolve_sender(payload):
     return phones.pop() if len(phones) == 1 else None
 
 
+def address_state(payload):
+    """Иностранный номер пропускаем только при однозначных адресах."""
+    raw = payload.get("_data", {})
+    key = raw.get("key", {}) if isinstance(raw, dict) else None
+    if (
+        not isinstance(key, dict)
+        or payload.get("participant")
+        or key.get("participant")
+        or key.get("fromMe")
+    ):
+        return "ambiguous"
+    phones, lids = set(), set()
+    for jid in (payload.get("from"), key.get("remoteJid"), key.get("remoteJidAlt")):
+        if not jid:
+            continue
+        m = re.fullmatch(
+            r"([0-9]{6,20})(?::[0-9]+)?@(lid|c[.]us|s[.]whatsapp[.]net)", str(jid)
+        )
+        if not m:
+            return "ambiguous"
+        (lids if m[2] == "lid" else phones).add(m[1])
+    if len(lids) > 1 or len(phones) > 1:
+        return "ambiguous"
+    if phones and re.fullmatch("[1-689][0-9]{5,14}", next(iter(phones))):
+        return "unsupported"
+    if lids and not phones:
+        return "lid"
+    return "ambiguous"
+
+
 @app.get("/health")
 def health():
     count, pending = routes.counts()
     if any(not w.is_alive() for w in getattr(app.state, "workers", [])):
         raise HTTPException(503)
-    return {"status": "ok", "routes": count, "pending": pending, **routes.age()}
+    return {
+        "status": "ok",
+        "routes": count,
+        "pending": pending,
+        "history_ready": history_ready(),
+        "history_through": checked_through,
+        "history_error": history_error,
+        **routes.recovery_status(),
+        **routes.age(),
+    }
 
 
 @app.post("/register")
@@ -209,9 +249,7 @@ async def handle_webhook(request: Request):
         or payload.get("isGroupStatus")
     ):
         return ignored
-    command = {"стоп": "stop", "старт": "start", "stop": "stop", "start": "start"}.get(
-        str(payload.get("body", "")).strip().lower()
-    )
+    command = COMMANDS.get(str(payload.get("body", "")).strip().lower())
     mid = payload.get("id")
     stamp = payload.get("timestamp")
     if (
@@ -223,6 +261,8 @@ async def handle_webhook(request: Request):
     ):
         return ignored
     phone = await run_in_threadpool(resolve_sender, payload)
+    if not phone and address_state(payload) == "lid":
+        await run_in_threadpool(routes.hold_lid, mid, payload["from"], command, stamp)
     if not phone or not await run_in_threadpool(
         routes.enqueue, phone, command, mid, stamp
     ):
@@ -253,6 +293,129 @@ def waha_request(method, path, **kwargs):
         allow_redirects=False,
         **kwargs,
     )
+
+
+COMMANDS = {"стоп": "stop", "старт": "start", "stop": "stop", "start": "start"}
+checked_through = 0
+history_ok = False
+history_error = ""
+PAGE = 50
+
+
+def history_ready():
+    return (
+        history_ok
+        and 0 <= time.time() - checked_through <= 90
+        and not routes.recovery_status()["unresolved"]
+    )
+
+
+def verify_history_owner():
+    response = waha_request("GET", f"/api/sessions/{WAHA_SESSION}")
+    info = response.json()
+    if (
+        response.status_code != 200
+        or not correct_owner(info)
+        or info.get("status") != "WORKING"
+        or ((info.get("config") or {}).get("noweb") or {})
+        .get("store", {})
+        .get("enabled")
+        is not True
+    ):
+        raise ValueError("history unavailable")
+
+
+def replay_commands():
+    global checked_through, history_ok
+    verify_history_owner()
+    through, end, offset, _ = routes.window(EXPECTED_PHONE, int(time.time()))
+    if end - through > 90:
+        history_ok = False
+    start = routes.lower_bound()
+    routes.resolve_lids(resolve_sender)
+    for _ in range(8):
+        with waha_request(
+            "GET",
+            f"/api/{WAHA_SESSION}/chats/all/messages",
+            params={
+                "limit": PAGE,
+                "offset": offset,
+                "filter.timestamp.gte": start,
+                "filter.timestamp.lte": end,
+                "filter.fromMe": "false",
+                "downloadMedia": "false",
+            },
+            stream=True,
+        ) as response:
+            if response.status_code != 200:
+                raise ValueError("history unavailable")
+            raw = response.raw.read(4194305, decode_content=True)
+            if len(raw) > 4194304:
+                raise ValueError("oversize page")
+            rows = json.loads(raw)
+        if not isinstance(rows, list) or len(rows) > PAGE:
+            raise ValueError("invalid page")
+        verify_history_owner()
+        ids = []
+        ignored = 0
+        for msg in rows:
+            stamp = msg.get("timestamp")
+            mid = msg.get("id")
+            if (
+                type(stamp) is not int
+                or not start <= stamp <= end
+                or not isinstance(mid, str)
+                or not 0 < len(mid) <= 256
+            ):
+                raise ValueError("invalid message")
+            ids.append(mid)
+            command = COMMANDS.get(str(msg.get("body", "")).strip().lower())
+            if (
+                not command
+                or msg.get("fromMe") is True
+                or msg.get("participant")
+                or msg.get("isGroupStatus")
+                or str(msg.get("from", "")).endswith(
+                    ("@g.us", "@broadcast", "@newsletter")
+                )
+            ):
+                continue
+            phone = resolve_sender(msg)
+            if msg.get("fromMe") is not False:
+                raise ValueError("invalid direction")
+            if not phone:
+                state = address_state(msg)
+                if state == "lid":
+                    routes.hold_lid(mid, msg["from"], command, stamp)
+                    continue
+                if state == "unsupported":
+                    ignored += 1
+                    continue
+                raise ValueError("unresolved sender")
+            routes.enqueue(phone, command, mid, stamp)
+        if not routes.advance(EXPECTED_PHONE, end, offset, ids, PAGE, ignored):
+            history_ok = False
+            offset = 0
+            continue
+        if not rows:
+            checked_through = end
+            state = routes.recovery_status()
+            history_ok = not state["unresolved"] and state["gap_start"] is None
+            return
+        offset += len(ids)
+    history_ok = False
+
+
+def history_worker(stop):
+    global history_ok, history_error
+    while not stop.is_set():
+        try:
+            replay_commands()
+            history_error = "" if history_ready() else "pending"
+        except Exception as exc:
+            history_error = type(exc).__name__
+            history_ok = False
+        stop.wait(30 if history_ready() else 10)
 
 
 COOKIE_KEY = secrets.token_bytes(32)
@@ -314,9 +477,22 @@ def login_page(request: Request):
             '<form method="post"><label>Ключ доступа <input type="password" name="token" required></label><button>Войти</button></form>'
         )
     try:
-        status = (
-            waha_request("GET", f"/api/sessions/{WAHA_SESSION}").json().get("status")
-        )
+        response = waha_request("GET", f"/api/sessions/{WAHA_SESSION}")
+        if response.status_code == 404:
+            waha_request(
+                "POST",
+                "/api/sessions",
+                json={
+                    "name": WAHA_SESSION,
+                    "start": True,
+                    "config": {
+                        "noweb": {"store": {"enabled": True, "fullSync": False}}
+                    },
+                },
+            )
+            status = "STARTING"
+        else:
+            status = response.json().get("status")
     except Exception:
         status = None
 
@@ -377,10 +553,14 @@ def send(request: Request, data: dict):
     try:
         info = waha_request("GET", f"/api/sessions/{WAHA_SESSION}").json()
         if not correct_owner(info) or info.get("status") != "WORKING":
-            raise HTTPException(503)
+            raise HTTPException(503, "consent_sync_pending")
     except (requests.RequestException, ValueError):
-        raise HTTPException(503)
+        raise HTTPException(503, "consent_sync_pending")
+    if not history_ready():
+        raise HTTPException(503, "consent_sync_pending")
     state = routes.reserve_send(domain, phone, operation, text)
+    if state == "consent_sync_pending":
+        raise HTTPException(503, state)
     if state == "sent":
         return {"status": "sent"}
     if state != "new":

@@ -20,7 +20,6 @@ services:
       - WHATSAPP_HOOK_EVENTS=message
       - WHATSAPP_HOOK_CUSTOM_HEADERS=X-Webhook-Secret:${GATEWAY_WEBHOOK_SECRET:?Set webhook secret}
       - WHATSAPP_RESTART_ALL_SESSIONS=True
-      - WHATSAPP_START_SESSION=default
       - WHATSAPP_DEFAULT_ENGINE=NOWEB
       - WAHA_PRINT_QR=false
       - WHATSAPP_API_KEY_EXCLUDE_PATH=ping,health

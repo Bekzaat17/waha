@@ -35,6 +35,25 @@ class Routes:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS sends(domain TEXT, operation TEXT, digest TEXT, state TEXT, PRIMARY KEY(domain,operation))"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS history_cursor(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,through INTEGER,upper_bound INTEGER,position INTEGER DEFAULT 0,last_page TEXT)"
+            )
+            db.execute("""CREATE TABLE IF NOT EXISTS recovery (
+                id INTEGER PRIMARY KEY, gap_start INTEGER, retry_at INTEGER,
+                deep_at INTEGER DEFAULT 0, lower_bound INTEGER, ignored INTEGER DEFAULT 0)""")
+            db.execute("INSERT OR IGNORE INTO recovery(id) VALUES(1)")
+            db.execute("""CREATE TABLE IF NOT EXISTS pending_lids (
+                event TEXT PRIMARY KEY, address TEXT NOT NULL, command TEXT NOT NULL, stamp INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS page_check(
+                id INTEGER PRIMARY KEY, pages INTEGER DEFAULT 0, chain TEXT DEFAULT '',previous TEXT)""")
+            db.execute("INSERT OR IGNORE INTO page_check(id) VALUES (1)")
+            if "registered_at" not in {
+                r[1] for r in db.execute("PRAGMA table_info(routes)")
+            }:
+                db.execute(
+                    "ALTER TABLE routes ADD COLUMN registered_at INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute("UPDATE routes SET registered_at=?", (int(time.time()),))
             db.execute("CREATE INDEX IF NOT EXISTS domain_due ON routes(domain,due)")
             if not db.execute("PRAGMA user_version").fetchone()[0]:
                 legacy = directory / "routes.json"
@@ -53,8 +72,8 @@ class Routes:
                                 "Check legacy routes and configured domains before migration"
                             )
                         db.execute(
-                            "INSERT INTO routes(phone,domain) VALUES (?,?)",
-                            (phone, domain),
+                            "INSERT INTO routes(phone,domain,registered_at) VALUES (?,?,?)",
+                            (phone, domain, int(time.time())),
                         )
                 db.execute("PRAGMA user_version=1")
             db.execute(
@@ -74,7 +93,7 @@ class Routes:
             ).fetchone()
             stamp, command, event = pref or (0, None, None)
             db.execute(
-                "INSERT OR IGNORE INTO routes(phone,domain,stamp,command,event,due) VALUES (?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO routes(phone,domain,stamp,command,event,due,registered_at) VALUES (?,?,?,?,?,?,?)",
                 (
                     phone,
                     domain,
@@ -82,6 +101,7 @@ class Routes:
                     command,
                     event,
                     int(time.time()) if command == "stop" else None,
+                    int(time.time()),
                 ),
             )
             return (
@@ -107,10 +127,14 @@ class Routes:
         event = hashlib.sha256(mid.encode()).hexdigest()
         # При одинаковой секунде приоритет имеет отказ. Повтор не откатывает новую команду.
         with self.transaction() as db:
+            db.execute(
+                "DELETE FROM pending_lids WHERE event=? AND stamp=? AND command=?",
+                (mid, stamp, command),
+            )
             exists = db.execute(
-                "SELECT 1 FROM routes WHERE phone=?", (phone,)
+                "SELECT registered_at FROM routes WHERE phone=?", (phone,)
             ).fetchone()
-            if not exists and command != "stop":
+            if command == "start" and (not exists or stamp < exists[0]):
                 return 0
             changed = db.execute(
                 """INSERT INTO consent(phone,stamp,command,event) VALUES (?,?,?,?)
@@ -135,6 +159,12 @@ class Routes:
             ).fetchone()
             if old:
                 return old[1] if old[0] == digest else "conflict"
+            if (
+                db.execute("SELECT 1 FROM pending_lids LIMIT 1").fetchone()
+                or db.execute("SELECT gap_start FROM recovery").fetchone()[0]
+                is not None
+            ):
+                return "consent_sync_pending"
             eligible = db.execute(
                 """SELECT 1 FROM routes WHERE domain=? AND phone=? AND due IS NULL
                 AND NOT EXISTS(SELECT 1 FROM consent WHERE phone=? AND command='stop')""",
@@ -230,6 +260,133 @@ class Routes:
                 (due, phone, domain, event),
             )
         return True
+
+    def hold_lid(self, mid, address, command, stamp):
+        with self.transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO pending_lids VALUES(?,?,?,?)",
+                (mid, address, command, stamp),
+            )
+
+    def resolve_lids(self, resolver):
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT event,address,command,stamp FROM pending_lids"
+            ).fetchall()
+        for mid, address, command, stamp in rows:
+            phone = resolver({"from": address})
+            if phone:
+                self.enqueue(phone, command, mid, stamp)
+
+    def recovery_status(self):
+        with self.transaction() as db:
+            gap, retry, ignored = db.execute(
+                "SELECT gap_start,retry_at,ignored FROM recovery"
+            ).fetchone()
+            unresolved, oldest = db.execute(
+                "SELECT count(*),min(stamp) FROM pending_lids"
+            ).fetchone()
+            return dict(
+                gap_start=gap,
+                recheck_at=retry,
+                unsupported=ignored,
+                unresolved=unresolved,
+                oldest_unresolved=oldest,
+            )
+
+    def lower_bound(self):
+        with self.transaction() as db:
+            return db.execute("SELECT lower_bound FROM recovery").fetchone()[0]
+
+    def window(self, owner, now):
+        with self.transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO history_cursor(id,owner,through) VALUES(1,?,?)",
+                (owner, now - 86400),
+            )
+            db.execute(
+                "UPDATE history_cursor SET upper_bound=? WHERE id=1 AND upper_bound IS NULL AND owner=?",
+                (now, owner),
+            )
+            row = db.execute(
+                "SELECT through,upper_bound,position,last_page FROM history_cursor WHERE owner=?",
+                (owner,),
+            ).fetchone()
+            if not row or row[1] < row[0]:
+                raise ValueError("history owner or time changed")
+            through, end, offset, _ = row
+            gap, retry, deep, lower = db.execute(
+                "SELECT gap_start,retry_at,deep_at,lower_bound FROM recovery"
+            ).fetchone()
+            if lower is None:
+                # При возобновлении сверки границы периода не меняются.
+                lower = max(0, through - (86400 if end - deep >= 21600 else 3600))
+                if offset:
+                    db.execute("UPDATE history_cursor SET position=0,last_page=NULL")
+                    row = (through, end, 0, None)
+                if end - through > 90 and deep and gap is None:
+                    gap = through
+                    retry = end + 300
+                if gap is not None and end >= retry:
+                    lower = min(lower, max(0, gap - 3600))
+                db.execute(
+                    "UPDATE recovery SET gap_start=?,retry_at=?,lower_bound=?",
+                    (gap, retry, lower),
+                )
+            return row
+
+    def advance(self, owner, end, offset, ids, limit, ignored=0):
+        page = hashlib.sha256(json.dumps(ids).encode()).hexdigest() if ids else None
+        with self.transaction() as db:
+            pages, chain, previous = db.execute(
+                "SELECT pages,chain,previous FROM page_check"
+            ).fetchone()
+            if ids:
+                db.execute(
+                    "UPDATE page_check SET pages=pages+1,chain=?",
+                    (hashlib.sha256((chain + page).encode()).hexdigest(),),
+                )
+            else:
+                if (pages > 1 or previous is not None) and previous != chain:
+                    changed = db.execute(
+                        """UPDATE history_cursor SET position=0,last_page=NULL
+                        WHERE owner=? AND upper_bound=? AND position=?""",
+                        (owner, end, offset),
+                    )
+                    if not changed.rowcount:
+                        raise ValueError("stale history")
+                    db.execute(
+                        "UPDATE page_check SET pages=0,chain='',previous=?", (chain,)
+                    )
+                    return False
+                db.execute("UPDATE page_check SET pages=0,chain='',previous=NULL")
+            updated = db.execute(
+                """UPDATE history_cursor SET through=coalesce(?,through), upper_bound=?, position=?,last_page=?
+                WHERE owner=? AND upper_bound=? AND position=? AND (last_page IS NULL OR last_page IS NOT ?)""",
+                (
+                    end if not ids else None,
+                    end if ids else None,
+                    offset + len(ids) if ids else 0,
+                    page,
+                    owner,
+                    end,
+                    offset,
+                    page,
+                ),
+            )
+            if not updated.rowcount:
+                raise ValueError("history page did not advance")
+            db.execute("UPDATE recovery SET ignored=ignored+?", (ignored,))
+            if not ids:
+                db.execute(
+                    """UPDATE recovery SET lower_bound=NULL,
+                deep_at=CASE WHEN ?-deep_at>=21600 THEN ? ELSE deep_at END,
+                gap_start=CASE WHEN retry_at<=? THEN NULL ELSE gap_start END,
+                retry_at=CASE WHEN retry_at<=? THEN NULL ELSE retry_at END""",
+                    (end, end, end, end),
+                )
+
+            return True
 
     def run(self, stop):
         while not stop.is_set():
